@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { SignInButton, UserButton, useAuth } from "@clerk/nextjs";
 import {
   Activity,
@@ -80,6 +80,25 @@ type Tab = "predict" | "leaderboard" | "chat" | "ask";
 const MATCH_ID = "demo";
 const TOTAL_INNINGS_BALLS = 120;
 
+function computeScoreboard(balls: Ball[]): Scoreboard {
+  let runs = 0;
+  let wickets = 0;
+  let legalBalls = 0;
+
+  for (const b of balls) {
+    runs += (b.runs ?? 0) + (b.extras ?? 0);
+    if (b.isWicket) wickets += 1;
+    if (b.isLegal) legalBalls += 1;
+  }
+
+  const completedOvers = Math.floor(legalBalls / 6);
+  const remBalls = legalBalls % 6;
+  const overs = `${completedOvers}.${remBalls}`;
+  const runRate = legalBalls > 0 ? (runs / legalBalls) * 6 : 0;
+
+  return { runs, wickets, legalBalls, overs, runRate };
+}
+
 function getBallBadge(b: Ball) {
   if (b.isWicket) {
     return {
@@ -147,69 +166,133 @@ export default function LiveMatchPage() {
   const seenSeqsRef = useRef<Set<number>>(new Set());
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  // Connect to /ws with replay + auto-reconnect
+  const fetchBalls = useCallback(async () => {
+    try {
+      const res = await fetch(
+        `/api/matches/${MATCH_ID}/balls?since=${lastSeqRef.current}`,
+        { cache: "no-store" }
+      );
+      if (!res.ok) return;
+
+      const data = await res.json();
+      const incomingBalls: Ball[] = Array.isArray(data.balls) ? data.balls : [];
+
+      setConnected(true);
+
+      if (incomingBalls.length === 0) return;
+
+      setBalls((prev) => {
+        const newlyAdded: Ball[] = [];
+        for (const incoming of incomingBalls) {
+          if (!seenSeqsRef.current.has(incoming.seq)) {
+            seenSeqsRef.current.add(incoming.seq);
+            lastSeqRef.current = Math.max(lastSeqRef.current, incoming.seq);
+            newlyAdded.push(incoming);
+          }
+        }
+        if (newlyAdded.length === 0) return prev;
+
+        // Prepend newest first, keep last 100
+        const merged = [...newlyAdded.reverse(), ...prev].slice(0, 100);
+        setScoreboard(computeScoreboard(merged));
+        return merged;
+      });
+    } catch {
+      // keep retrying on next poll tick
+    }
+  }, []);
+
+  // Connect to /ws with replay + auto-reconnect + REST polling fallback (for Vercel)
   useEffect(() => {
     let unmounted = false;
+
+    const startPolling = () => {
+      if (unmounted || pollIntervalRef.current) return;
+      fetchBalls();
+      pollIntervalRef.current = setInterval(fetchBalls, 2500);
+    };
+
+    const stopPolling = () => {
+      if (pollIntervalRef.current) {
+        clearInterval(pollIntervalRef.current);
+        pollIntervalRef.current = null;
+      }
+    };
+
+    // Load existing balls from Postgres immediately
+    fetchBalls();
 
     const connect = () => {
       if (unmounted) return;
       const protocol = window.location.protocol === "https:" ? "wss" : "ws";
       const wsUrl = `${protocol}://${window.location.host}/ws?matchId=${MATCH_ID}&since=${lastSeqRef.current}`;
 
-      const ws = new WebSocket(wsUrl);
-      wsRef.current = ws;
+      try {
+        const ws = new WebSocket(wsUrl);
+        wsRef.current = ws;
 
-      ws.onopen = () => setConnected(true);
+        ws.onopen = () => {
+          stopPolling();
+          setConnected(true);
+        };
 
-      ws.onmessage = (event) => {
-        try {
-          const data = JSON.parse(event.data);
+        ws.onmessage = (event) => {
+          try {
+            const data = JSON.parse(event.data);
 
-          if (data.type === "ball" && data.ball) {
-            const incoming: Ball = data.ball;
-            if (!seenSeqsRef.current.has(incoming.seq)) {
-              seenSeqsRef.current.add(incoming.seq);
-              lastSeqRef.current = Math.max(lastSeqRef.current, incoming.seq);
-              setBalls((prev) => [incoming, ...prev].slice(0, 100));
+            if (data.type === "ball" && data.ball) {
+              const incoming: Ball = data.ball;
+              if (!seenSeqsRef.current.has(incoming.seq)) {
+                seenSeqsRef.current.add(incoming.seq);
+                lastSeqRef.current = Math.max(lastSeqRef.current, incoming.seq);
+                setBalls((prev) => [incoming, ...prev].slice(0, 100));
+              }
+              if (data.scoreboard) {
+                setScoreboard(data.scoreboard);
+              }
             }
-            if (data.scoreboard) {
-              setScoreboard(data.scoreboard);
+
+            if (data.type === "commentary" && data.ballId && data.commentary) {
+              setBalls((prev) =>
+                prev.map((b) =>
+                  b.id === data.ballId
+                    ? { ...b, commentary: data.commentary }
+                    : b
+                )
+              );
             }
+          } catch {
+            // ignore malformed messages
           }
+        };
 
-          if (data.type === "commentary" && data.ballId && data.commentary) {
-            setBalls((prev) =>
-              prev.map((b) =>
-                b.id === data.ballId ? { ...b, commentary: data.commentary } : b
-              )
-            );
+        ws.onclose = () => {
+          if (!unmounted) {
+            startPolling();
+            reconnectTimerRef.current = setTimeout(connect, 5000);
           }
-        } catch {
-          // ignore malformed messages
-        }
-      };
+        };
 
-      ws.onclose = () => {
-        setConnected(false);
-        if (!unmounted) {
-          reconnectTimerRef.current = setTimeout(connect, 2000);
-        }
-      };
-
-      ws.onerror = () => {
-        ws.close();
-      };
+        ws.onerror = () => {
+          startPolling();
+          ws.close();
+        };
+      } catch {
+        startPolling();
+      }
     };
 
     connect();
 
     return () => {
       unmounted = true;
+      stopPolling();
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
       wsRef.current?.close();
     };
-  }, []);
+  }, [fetchBalls]);
 
   // Load leaderboard / chat when tab opens
   useEffect(() => {

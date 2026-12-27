@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import prisma from "@/lib/prisma";
 
+export const dynamic = "force-dynamic";
+
 export async function GET(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
@@ -11,7 +13,10 @@ export async function GET(
     const since = Number(sinceParam);
 
     if (Number.isNaN(since) || since < 0) {
-      return NextResponse.json({ error: "Invalid since parameter" }, { status: 400 });
+      return NextResponse.json(
+        { error: "Invalid since parameter" },
+        { status: 400 }
+      );
     }
 
     const balls = await prisma.ball.findMany({
@@ -22,9 +27,19 @@ export async function GET(
       orderBy: { seq: "asc" },
     });
 
-    return NextResponse.json({ balls });
+    return NextResponse.json(
+      { balls },
+      {
+        headers: {
+          "Cache-Control": "no-store, no-cache, must-revalidate",
+        },
+      }
+    );
   } catch (err) {
     console.error("GET /api/matches/[id]/balls error:", err);
-    return NextResponse.json({ error: "Failed to load balls" }, { status: 500 });
+    return NextResponse.json(
+      { error: "Failed to load balls" },
+      { status: 500 }
+    );
   }
 }
