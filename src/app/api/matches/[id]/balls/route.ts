@@ -1,21 +1,30 @@
 import { NextRequest, NextResponse } from "next/server";
-import  prisma  from "@/lib/prisma";
+import prisma from "@/lib/prisma";
 
 export async function GET(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const { id } = await context.params;
-  const sinceParam = req.nextUrl.searchParams.get("since") ?? "0";
-  const since = Number.isNaN(Number(sinceParam)) ? 0 : Number(sinceParam);
+  try {
+    const { id: matchId } = await context.params;
+    const sinceParam = req.nextUrl.searchParams.get("since") ?? "0";
+    const since = Number(sinceParam);
 
-  const balls = await prisma.ball.findMany({
-    where: {
-      matchId: id,
-      seq: { gt: since },
-    },
-    orderBy: { seq: "asc" },
-  });
+    if (Number.isNaN(since) || since < 0) {
+      return NextResponse.json({ error: "Invalid since parameter" }, { status: 400 });
+    }
 
-  return NextResponse.json({ balls });
+    const balls = await prisma.ball.findMany({
+      where: {
+        matchId,
+        seq: { gt: since },
+      },
+      orderBy: { seq: "asc" },
+    });
+
+    return NextResponse.json({ balls });
+  } catch (err) {
+    console.error("GET /api/matches/[id]/balls error:", err);
+    return NextResponse.json({ error: "Failed to load balls" }, { status: 500 });
+  }
 }

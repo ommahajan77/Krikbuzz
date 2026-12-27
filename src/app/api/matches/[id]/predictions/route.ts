@@ -1,15 +1,25 @@
 import { NextRequest, NextResponse } from "next/server";
-import  prisma  from "@/lib/prisma";
+import prisma from "@/lib/prisma";
 import { parseBucket } from "@/lib/predictions";
+import { auth } from "@clerk/nextjs/server";
+import { getAuthUser } from "@/lib/auth";
+
+
+
 
 export async function POST(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
+  const user = await getAuthUser(req);
+if (!user) {
+  return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+}
+const userId = user.userId;
   const { id: matchId } = await context.params;
   const body = await req.json();
 
-  const { innings, over, bucket, userId = "demo-fan" } = body;
+  const { innings, over, bucket } = body;
 
   const parsedBucket = parseBucket(String(bucket));
   if (!parsedBucket || typeof innings !== "number" || typeof over !== "number") {
@@ -24,7 +34,6 @@ export async function POST(
     return NextResponse.json({ error: "Match not found" }, { status: 404 });
   }
 
-  // Lock predictions once the over has started
   if (innings < match.currentInnings || (innings === match.currentInnings && over <= match.currentOver)) {
     return NextResponse.json(
       { error: "Predictions are locked for this over" },
@@ -32,7 +41,6 @@ export async function POST(
     );
   }
 
-  // Ensure demo user exists while auth webhook is deferred
   await prisma.user.upsert({
     where: { id: userId },
     update: {},

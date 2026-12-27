@@ -1,10 +1,21 @@
 import { NextRequest, NextResponse } from "next/server";
-import  prisma  from "@/lib/prisma";
+import { auth } from "@clerk/nextjs/server";
+import prisma from "@/lib/prisma";
 import { isAbusiveMessage } from "@/lib/ai";
+import { getAuthUser } from "@/lib/auth";
 
 // In-memory sliding window: userId -> array of timestamps (ms)
-const userMessageTimestamps = new Map<string, number[]>();
-const WINDOW_MS = 10_000;
+
+
+// Persist across Next.js dev-mode reloads / workers
+const globalForRateLimit = globalThis as unknown as {
+  chatRateLimit?: Map<string, number[]>;
+};
+const userMessageTimestamps =
+  globalForRateLimit.chatRateLimit ?? new Map<string, number[]>();
+globalForRateLimit.chatRateLimit = userMessageTimestamps;
+
+const WINDOW_MS = 60_000; // 1 minute window
 const MAX_MESSAGES = 5;
 
 function checkRateLimit(userId: string): boolean {
@@ -39,8 +50,14 @@ export async function POST(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
+  const user = await getAuthUser(req);
+if (!user) {
+  return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+}
+const userId = user.userId;
+
   const { id: matchId } = await context.params;
-  const { text, userId = "demo-fan" } = await req.json();
+  const { text } = await req.json();
 
   if (!text || typeof text !== "string" || text.trim().length === 0) {
     return NextResponse.json({ error: "Message text is required" }, { status: 400 });
